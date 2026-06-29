@@ -1,0 +1,567 @@
+Option Explicit
+
+Sub CalculateOverlandTAT_Master_Dynamic()
+    
+    Dim wbDCT As Workbook, wbRC As Workbook
+    Dim dctFilePath As String, rcFilePath As String
+    
+    ' ==========================================
+    ' 1. Prompt for Target Data Load (Blank = All)
+    ' ==========================================
+    Dim userInput As String, userParts() As String
+    Dim targetMonth As Integer, targetYear As Integer
+    Dim periodStr As String
+
+    userInput = InputBox("Enter target year (YYYY) or month/year (MM/YYYY) for analysis." & vbCrLf & vbCrLf & _
+    "Tip: Leave this blank and click OK to process the ENTIRE file.", _
+    "Select Target Period", "")
+    
+    ' Handle blank input for ALL Data
+    If Trim(userInput) = "" Then
+        targetYear = 0
+        targetMonth = 0
+        periodStr = "All Data"
+    Else
+        userInput = Replace(userInput, "-", "/")
+        userParts = Split(userInput, "/")
+
+        If UBound(userParts) = 1 Then
+            If IsNumeric(userParts(0)) And IsNumeric(userParts(1)) Then
+                targetMonth = CInt(userParts(0)): targetYear = CInt(userParts(1))
+                periodStr = Format(targetMonth, "00") & "/" & targetYear
+            Else
+                MsgBox "Invalid date format. Please use numerical MM/YYYY.", vbCritical: Exit Sub
+            End If
+        ElseIf UBound(userParts) = 0 Then
+            If IsNumeric(userParts(0)) And Len(userParts(0)) = 4 Then
+                targetMonth = 0 ' 0 indicates load the whole year
+                targetYear = CInt(userParts(0))
+                periodStr = CStr(targetYear)
+            Else
+                MsgBox "Invalid format. Use YYYY or MM/YYYY.", vbCritical: Exit Sub
+            End If
+        Else
+            MsgBox "Invalid date format.", vbCritical: Exit Sub
+        End If
+    End If
+    
+    ' ==========================================
+    ' 2. Prompt for Files
+    ' ==========================================
+    MsgBox "Please select the DCT Data File.", vbInformation, "Select DCT File"
+    dctFilePath = Application.GetOpenFilename("Excel Files (*.xls*), *.xls*", , "Select DCT Data File")
+    If dctFilePath = "False" Then Exit Sub
+
+    MsgBox "Please select the Rate Card File.", vbInformation, "Select Rate Card"
+    rcFilePath = Application.GetOpenFilename("Excel Files (*.xls*), *.xls*", , "Select Rate Card File")
+    If rcFilePath = "False" Then Exit Sub
+
+    Application.ScreenUpdating = False
+    Application.Calculation = xlCalculationManual
+    Application.DisplayAlerts = False
+
+    Set wbDCT = Workbooks.Open(dctFilePath, ReadOnly:=True)
+    Set wbRC = Workbooks.Open(rcFilePath, ReadOnly:=True)
+
+    ' ==========================================
+    ' 3. Load Rate Card into Dictionary
+    ' ==========================================
+    Dim wsRC As Worksheet: Set wsRC = wbRC.Sheets(1)
+    Dim dictRC As Object: Set dictRC = CreateObject("Scripting.Dictionary"): dictRC.CompareMode = vbTextCompare
+    
+    Dim lastRowRC As Long: lastRowRC = wsRC.Cells(wsRC.Rows.Count, "A").End(xlUp).Row
+    Dim c_rcOrig As Long, c_rcDest As Long, c_rcType As Long, c_rcCap As Long, c_rcLTL As Long, c_rcFTL As Long
+    
+    c_rcOrig = FindHeader(wsRC, "Origin ID"): c_rcDest = FindHeader(wsRC, "Destination ID")
+    c_rcType = FindHeader(wsRC, "Truck Type"): c_rcCap = FindHeader(wsRC, "Truck Capacity")
+    c_rcLTL = FindHeader(wsRC, "LTL Rate per Kg"): c_rcFTL = FindHeader(wsRC, "FTL Cost (INR)")
+    
+    Dim i As Long, rcKey As String, orig As String, dest As String, tType As String, tCap As String
+    Dim rateLTL As Double, rateFTL As Double, rawLTL As Variant, rawFTL As Variant
+    
+    For i = 2 To lastRowRC
+        orig = CleanID(wsRC.Cells(i, c_rcOrig).Value): dest = CleanID(wsRC.Cells(i, c_rcDest).Value)
+        tType = CleanStr(wsRC.Cells(i, c_rcType).Value): tCap = CStr(ExtractNumeric(wsRC.Cells(i, c_rcCap).Value))
+        rawLTL = ExtractNumeric(wsRC.Cells(i, c_rcLTL).Value): rawFTL = ExtractNumeric(wsRC.Cells(i, c_rcFTL).Value)
+        If rawLTL <> "" Then rateLTL = CDbl(rawLTL) Else rateLTL = 0
+        If rawFTL <> "" Then rateFTL = CDbl(rawFTL) Else rateFTL = 0
+        
+        dictRC(orig & "|" & dest & "|" & tType & "|" & tCap) = Array(rateLTL, rateFTL)
+        dictRC(orig & "|" & dest & "|" & tType) = Array(rateLTL, rateFTL)
+    Next i
+    wbRC.Close False
+    
+    ' ==========================================
+    ' 4. Process DCT Data & Add Helper Columns
+    ' ==========================================
+    Dim wsDCT As Worksheet: Set wsDCT = wbDCT.Sheets(1)
+    Dim lastRowDCT As Long: lastRowDCT = wsDCT.Cells(wsDCT.Rows.Count, "A").End(xlUp).Row
+    
+    Dim c_Plant As Long, c_ShipTo As Long, c_LR As Long, c_Date As Long, c_Duration As Long
+    Dim c_Weight As Long, c_Cap As Long, c_Truck As Long, c_CustDel As Long, c_LSP As Long
+    
+    c_Plant = FindHeader(wsDCT, "Plant"): c_ShipTo = FindHeader(wsDCT, "SHIPTOPARTY")
+    c_LR = FindHeader(wsDCT, "LrNumber"): c_Date = FindHeader(wsDCT, "ActualDelivaryDate")
+    c_Duration = FindHeader(wsDCT, "ACTUAL_DELIVERY_DURATION_FORMATTED"): c_Weight = FindHeader(wsDCT, "CorrectedWeight")
+    c_Cap = FindHeader(wsDCT, "truckCapacity"): c_Truck = FindHeader(wsDCT, "TruckType")
+    c_CustDel = FindHeader(wsDCT, "CustomerDelivery"): c_LSP = FindHeader(wsDCT, "LSPName")
+
+    Dim outArr() As Variant: ReDim outArr(1 To lastRowDCT, 1 To 18)
+    Dim outRow As Long: outRow = 1
+    
+    Dim lrNum As String, durationStr As String, custDelStr As String, lspName As String, mapStatus As String, laneStr As String
+    Dim isLTL As Boolean, weight As Double, grossFreight As Double, penaltyPct As Double, penaltyAmt As Double, netFreight As Double
+    Dim dateVal As Variant, actualDate As Date, rawWt As Variant
+    Dim processRecord As Boolean
+    
+    For i = 2 To lastRowDCT
+        lrNum = Trim(CStr(wsDCT.Cells(i, c_LR).Value))
+        If lrNum <> "" Then
+            dateVal = wsDCT.Cells(i, c_Date).Value
+            actualDate = ParseSafeDate(dateVal)
+            
+            processRecord = False
+            If actualDate > 0 Then
+                If targetYear = 0 Then
+                    processRecord = True ' Process All Data
+                ElseIf Year(actualDate) = targetYear And (targetMonth = 0 Or Month(actualDate) = targetMonth) Then
+                    processRecord = True ' Process specific Year or Month
+                End If
+            End If
+            
+            If processRecord Then
+                orig = CleanID(wsDCT.Cells(i, c_Plant).Value): dest = CleanID(wsDCT.Cells(i, c_ShipTo).Value)
+                tType = CleanStr(wsDCT.Cells(i, c_Truck).Value): tCap = CStr(ExtractNumeric(wsDCT.Cells(i, c_Cap).Value))
+                durationStr = CleanStr(wsDCT.Cells(i, c_Duration).Value): custDelStr = CleanStr(wsDCT.Cells(i, c_CustDel).Value)
+                lspName = UCase(Trim(CStr(wsDCT.Cells(i, c_LSP).Value))): laneStr = orig & " to " & dest
+                
+                rawWt = ExtractNumeric(wsDCT.Cells(i, c_Weight).Value)
+                If rawWt <> "" Then weight = CDbl(rawWt) Else weight = 0
+                isLTL = (InStr(1, tType, "LTL") > 0)
+                grossFreight = 0
+                mapStatus = "Mapped Successfully"
+                
+                rcKey = orig & "|" & dest & "|" & tType & "|" & tCap
+                If dictRC.Exists(rcKey) Then
+                    If isLTL Then grossFreight = weight * dictRC(rcKey)(0) Else grossFreight = dictRC(rcKey)(1)
+                ElseIf dictRC.Exists(orig & "|" & dest & "|" & tType) Then
+                    If isLTL Then grossFreight = weight * dictRC(orig & "|" & dest & "|" & tType)(0) Else grossFreight = dictRC(orig & "|" & dest & "|" & tType)(1)
+                ElseIf Not isLTL Then
+                    If dictRC.Exists(orig & "|" & dest & "|FTL|" & tCap) Then
+                        grossFreight = dictRC(orig & "|" & dest & "|FTL|" & tCap)(1)
+                    ElseIf dictRC.Exists(orig & "|" & dest & "|FTL") Then
+                        grossFreight = dictRC(orig & "|" & dest & "|FTL")(1)
+                    Else
+                        mapStatus = "Rate/Lane Missing"
+                    End If
+                Else
+                    mapStatus = "Rate/Lane Missing"
+                End If
+                
+                If mapStatus = "Mapped Successfully" And grossFreight = 0 Then mapStatus = "Zero Value in Rate Card"
+                
+                penaltyPct = 0
+                If InStr(1, custDelStr, "APPOINTMENT") = 0 Then
+                    Select Case durationStr
+                        Case "1", "1DAY", "1DAYS": If isLTL Then penaltyPct = 0.03 Else penaltyPct = 0.025
+                        Case "2", "2DAY", "2DAYS": penaltyPct = 0.05
+                        Case "3", "3DAY", "3DAYS": If isLTL Then penaltyPct = 0.1 Else penaltyPct = 0.075
+                        Case "4", "5", "4DAY", "5DAY", "4DAYS", "5DAYS", "6-10DAYS", "GREATERTHAN10DAYS", ">10DAYS", "6-10": If isLTL Then penaltyPct = 0.15 Else penaltyPct = 0.1
+                    End Select
+                End If
+                
+                penaltyAmt = grossFreight * penaltyPct
+                netFreight = grossFreight - penaltyAmt
+                
+                outArr(outRow, 1) = lrNum: outArr(outRow, 2) = actualDate
+                outArr(outRow, 3) = Format(actualDate, "mmm") ' Month for Slicer
+                outArr(outRow, 4) = Year(actualDate)          ' Year for Slicer
+                outArr(outRow, 5) = lspName: outArr(outRow, 6) = laneStr
+                outArr(outRow, 7) = wsDCT.Cells(i, c_Truck).Value
+                outArr(outRow, 8) = IIf(isLTL, "LTL", "FTL/Other") ' Type Group for Slicer
+                outArr(outRow, 9) = weight: outArr(outRow, 10) = wsDCT.Cells(i, c_Duration).Value
+                outArr(outRow, 11) = wsDCT.Cells(i, c_CustDel).Value: outArr(outRow, 12) = grossFreight
+                outArr(outRow, 13) = penaltyPct: outArr(outRow, 14) = penaltyAmt
+                outArr(outRow, 15) = netFreight: outArr(outRow, 16) = mapStatus
+                outArr(outRow, 17) = IIf(penaltyPct > 0, 1, 0) ' Is Delayed Count
+                outArr(outRow, 18) = 1 ' LR Counter
+                
+                outRow = outRow + 1
+            End If
+        End If
+    Next i
+    wbDCT.Close False
+    
+    If outRow = 1 Then
+        Application.ScreenUpdating = True: Application.Calculation = xlCalculationAutomatic: Application.DisplayAlerts = True
+        MsgBox "No records found for " & periodStr & ".", vbExclamation, "No Data"
+        Exit Sub
+    End If
+    
+    ' ==========================================
+    ' 5. Sheet 1: Write Raw Data Table
+    ' ==========================================
+    Dim wbOut As Workbook: Set wbOut = Workbooks.Add
+    Dim wsCalc As Worksheet, wsDashText As Worksheet, wsDashVis As Worksheet, wsPivots As Worksheet
+    
+    Set wsCalc = wbOut.Sheets(1): wsCalc.Name = "TAT Calculation Data"
+    wsCalc.Range("A1").Resize(1, 18).Value = Array("LR Number", "Actual Delivery Date", "Month", "Year", "LSP Name", "Lane", "Truck Type", "LTL vs FTL", "Weight (Kg)", "Delay Duration", "Customer Delivery Type", "Gross Freight", "Penalty %", "Penalty Amount", "Net Payable", "Mapping Status", "Is Delayed", "LR Count")
+    
+    If outRow > 1 Then
+        wsCalc.Range("A2").Resize(outRow - 1, 18).Value = outArr
+        wsCalc.ListObjects.Add(xlSrcRange, wsCalc.Range("A1").Resize(outRow, 18), , xlYes).Name = "TblCalc"
+    End If
+    wsCalc.Columns("B:B").NumberFormat = "dd/mm/yyyy"
+    wsCalc.Columns("L:L").NumberFormat = "#,##0.00": wsCalc.Columns("M:M").NumberFormat = "0.0%"
+    wsCalc.Columns("N:O").NumberFormat = "#,##0.00": wsCalc.Columns.AutoFit
+    
+    ' ==========================================
+    ' 6. Create Shared Pivot Cache
+    ' ==========================================
+    Dim pCache As PivotCache
+    Set pCache = wbOut.PivotCaches.Create(SourceType:=xlDatabase, SourceData:="TblCalc")
+    Set wsPivots = wbOut.Sheets.Add: wsPivots.Name = "PivotData"
+    
+    ' ==========================================
+    ' 7. Sheet 2: Dynamic LSP Table (Pivot)
+    ' ==========================================
+    Set wsDashText = wbOut.Sheets.Add(After:=wsCalc)
+    wsDashText.Name = "LSP Table Dashboard"
+    ActiveWindow.DisplayGridlines = False
+    
+    Dim ptTable As PivotTable
+    Set ptTable = pCache.CreatePivotTable(TableDestination:=wsDashText.Range("A1"), TableName:="PivotLSPTable")
+    
+    With ptTable
+        .PivotFields("LSP Name").Orientation = xlRowField
+        .AddDataField .PivotFields("LR Count"), "Total LRs ", xlSum
+        .AddDataField .PivotFields("Is Delayed"), "Delayed LRs ", xlSum
+        With .AddDataField(.PivotFields("Penalty Amount"), "Total TAT Cost Deducted ", xlSum)
+            .NumberFormat = "#,##0.00"
+        End With
+        .TableStyle2 = "PivotStyleLight16"
+        .RowGrand = True
+    End With
+    wsDashText.Columns.AutoFit
+    
+    ' ==========================================
+    ' 8. Sheet 3: Dynamic Visual Dashboard
+    ' ==========================================
+    Set wsDashVis = wbOut.Sheets.Add(After:=wsDashText)
+    wsDashVis.Name = "Visual Dashboard"
+    ActiveWindow.DisplayGridlines = False
+    wsDashVis.Range("B1").Value = "GS Logistics Dynamic Dashboard (" & periodStr & ")"
+    wsDashVis.Range("B1").Font.Size = 20: wsDashVis.Range("B1").Font.Bold = True
+
+    ' --- Build Hidden Pivots for Charts ---
+    Dim ptBar As PivotTable, ptPct As PivotTable, ptMap As PivotTable, ptSev As PivotTable, ptType As PivotTable, ptLane As PivotTable
+    
+    ' P1: LSP Penalties (Column)
+    Set ptBar = pCache.CreatePivotTable(TableDestination:=wsPivots.Range("A1"), TableName:="PBar")
+    ptBar.PivotFields("LSP Name").Orientation = xlRowField
+    ptBar.AddDataField ptBar.PivotFields("Penalty Amount"), "SumLSP", xlSum
+
+    ' P2: LSP Delay % (Column)
+    Set ptPct = pCache.CreatePivotTable(TableDestination:=wsPivots.Range("E1"), TableName:="PPct")
+    ptPct.CalculatedFields.Add "DelayRate", "='Is Delayed' / 'LR Count'"
+    ptPct.PivotFields("LSP Name").Orientation = xlRowField
+    ptPct.AddDataField ptPct.PivotFields("DelayRate"), "Delay %", xlSum
+    ptPct.PivotFields("Delay %").NumberFormat = "0.0%"
+
+    ' P3: Mapping Health
+    Set ptMap = pCache.CreatePivotTable(TableDestination:=wsPivots.Range("I1"), TableName:="PMap")
+    ptMap.PivotFields("Mapping Status").Orientation = xlRowField
+    ptMap.AddDataField ptMap.PivotFields("LR Count"), "CountLR", xlSum
+    
+    ' P4: Severity
+    Set ptSev = pCache.CreatePivotTable(TableDestination:=wsPivots.Range("M1"), TableName:="PSev")
+    ptSev.PivotFields("Delay Duration").Orientation = xlRowField
+    ptSev.AddDataField ptSev.PivotFields("LR Count"), "CountSev", xlSum
+    
+    ' P5: LTL vs FTL (Volume)
+    Set ptType = pCache.CreatePivotTable(TableDestination:=wsPivots.Range("Q1"), TableName:="PType")
+    ptType.PivotFields("LTL vs FTL").Orientation = xlRowField
+    ptType.AddDataField ptType.PivotFields("LR Count"), "Count of LRs", xlSum
+    
+    ' P6: Top Lanes (Bar)
+    Set ptLane = pCache.CreatePivotTable(TableDestination:=wsPivots.Range("U1"), TableName:="PLane")
+    ptLane.PivotFields("Lane").Orientation = xlRowField
+    ptLane.AddDataField ptLane.PivotFields("Penalty Amount"), "SumLane", xlSum
+    ptLane.PivotFields("Lane").AutoSort xlDescending, "SumLane"
+    On Error Resume Next
+    ptLane.PivotFields("Lane").PivotFilters.Add2 Type:=xlTopCount, DataField:=ptLane.PivotFields("SumLane"), Value1:=10
+    On Error GoTo 0
+    
+    ' --- Draw Pivot Charts on Visual Dash ---
+    Dim chtObj As ChartObject
+    
+    ' Chart 1: Bar Chart LSP (Penalty)
+    Set chtObj = wsDashVis.ChartObjects.Add(Left:=15, Top:=40, Width:=400, Height:=250)
+    chtObj.Chart.SetSourceData Source:=ptBar.TableRange1
+    chtObj.Chart.ChartType = xlColumnClustered
+    chtObj.Chart.HasTitle = True: chtObj.Chart.ChartTitle.Text = "Total Penalty Amount by LSP"
+    chtObj.Chart.HasLegend = False: chtObj.Chart.ShowAllFieldButtons = False
+    
+    ' Chart 2: Bar Chart LSP (Delay %)
+    Set chtObj = wsDashVis.ChartObjects.Add(Left:=430, Top:=40, Width:=400, Height:=250)
+    chtObj.Chart.SetSourceData Source:=ptPct.TableRange1
+    chtObj.Chart.ChartType = xlColumnClustered
+    chtObj.Chart.HasTitle = True: chtObj.Chart.ChartTitle.Text = "% of LRs Delayed by LSP"
+    chtObj.Chart.HasLegend = False: chtObj.Chart.ShowAllFieldButtons = False
+    
+    ' Chart 3: Mapping Health Pie
+    Set chtObj = wsDashVis.ChartObjects.Add(Left:=15, Top:=310, Width:=260, Height:=220)
+    chtObj.Chart.SetSourceData Source:=ptMap.TableRange1
+    chtObj.Chart.ChartType = xlPie
+    chtObj.Chart.HasTitle = True: chtObj.Chart.ChartTitle.Text = "Mapping Health"
+    chtObj.Chart.ShowAllFieldButtons = False: chtObj.Chart.HasLegend = True
+    If chtObj.Chart.SeriesCollection.Count > 0 Then
+        chtObj.Chart.ApplyDataLabels Type:=xlDataLabelsShowPercent
+        With chtObj.Chart.SeriesCollection(1).DataLabels
+            .ShowPercentage = True: .ShowValue = False: .ShowCategoryName = False: .Position = xlLabelPositionOutsideEnd
+        End With
+    End If
+    
+    ' Chart 4: Severity Doughnut
+    Set chtObj = wsDashVis.ChartObjects.Add(Left:=290, Top:=310, Width:=260, Height:=220)
+    chtObj.Chart.SetSourceData Source:=ptSev.TableRange1
+    chtObj.Chart.ChartType = xlDoughnut
+    chtObj.Chart.HasTitle = True: chtObj.Chart.ChartTitle.Text = "Delay Severity Breakdown"
+    chtObj.Chart.ShowAllFieldButtons = False: chtObj.Chart.HasLegend = True
+    If chtObj.Chart.SeriesCollection.Count > 0 Then
+        chtObj.Chart.ApplyDataLabels Type:=xlDataLabelsShowPercent
+        With chtObj.Chart.SeriesCollection(1).DataLabels
+            .ShowPercentage = True: .ShowValue = False: .ShowCategoryName = False
+        End With
+    End If
+    
+    ' Chart 5: LTL vs FTL Pie
+    Set chtObj = wsDashVis.ChartObjects.Add(Left:=565, Top:=310, Width:=265, Height:=220)
+    chtObj.Name = "chtLTLFTL" ' Naming the chart so the toggle macro can find it later
+    chtObj.Chart.SetSourceData Source:=ptType.TableRange1
+    chtObj.Chart.ChartType = xlPie
+    chtObj.Chart.HasTitle = True: chtObj.Chart.ChartTitle.Text = "Volume Breakdown: LTL vs FTL"
+    chtObj.Chart.ShowAllFieldButtons = False
+    chtObj.Chart.HasLegend = True
+
+    If chtObj.Chart.SeriesCollection.Count > 0 Then
+        chtObj.Chart.ApplyDataLabels Type:=xlDataLabelsShowPercent
+        With chtObj.Chart.SeriesCollection(1).DataLabels
+            .ShowPercentage = True
+            .ShowValue = False
+            .ShowCategoryName = False
+            .Position = xlLabelPositionCenter
+        End With
+    End If
+    
+    ' --- ADD TOGGLE BUTTON TO CHART 5 ---
+    Dim btnToggle As Button
+    Set btnToggle = wsDashVis.Buttons.Add(chtObj.Left + chtObj.Width - 95, chtObj.Top + chtObj.Height - 30, 90, 20)
+    btnToggle.Caption = "Toggle Cost/Vol"
+    btnToggle.Font.Size = 9
+    ' Connects to the new macro added below
+    btnToggle.OnAction = "'" & ThisWorkbook.Name & "'!ToggleLTLFTLData"
+    
+    ' Chart 6: Top Lanes Bar
+    Set chtObj = wsDashVis.ChartObjects.Add(Left:=15, Top:=550, Width:=815, Height:=280)
+    chtObj.Chart.SetSourceData Source:=ptLane.TableRange1
+    chtObj.Chart.ChartType = xlBarClustered
+    chtObj.Chart.HasTitle = True: chtObj.Chart.ChartTitle.Text = "Top Problematic Lanes (By Penalty Amount)"
+    chtObj.Chart.ShowAllFieldButtons = False: chtObj.Chart.HasLegend = False
+    On Error Resume Next: chtObj.Chart.Axes(xlCategory).ReversePlotOrder = True: On Error GoTo 0
+    If chtObj.Chart.SeriesCollection.Count > 0 Then
+        chtObj.Chart.ApplyDataLabels Type:=xlDataLabelsShowValue
+        With chtObj.Chart.SeriesCollection(1).DataLabels
+            .ShowValue = True: .ShowCategoryName = False: .ShowPercentage = False: .NumberFormat = "#,##0.00"
+        End With
+    End If
+
+    ' ==========================================
+    ' 9. Add Universal Slicers (Wider Layout to Prevent Scrolling)
+    ' ==========================================
+    Dim slcCache As SlicerCache, slc As Slicer
+    Dim sLeft As Double: sLeft = 850
+    
+    ' 1. YEAR Slicer
+    Set slcCache = ActiveWorkbook.SlicerCaches.Add2(ptTable, "Year", "YearSlicer")
+    Set slc = slcCache.Slicers.Add(wsDashVis, , "Year", "Year", Top:=40, Left:=sLeft, Width:=220, Height:=60)
+    slc.NumberOfColumns = 2 ' Eliminates vertical scrolling for year selection
+    ConnectSlicerToAllPivots slcCache, wsPivots, wsDashText
+    
+    ' 2. MONTH Slicer
+    Set slcCache = ActiveWorkbook.SlicerCaches.Add2(ptTable, "Month", "MonthSlicer")
+    Set slc = slcCache.Slicers.Add(wsDashVis, , "Month", "Month", Top:=110, Left:=sLeft, Width:=220, Height:=110)
+    slc.NumberOfColumns = 3 ' Fits 12 months perfectly in a grid
+    ConnectSlicerToAllPivots slcCache, wsPivots, wsDashText
+    
+    ' 3. LSP NAME Slicer
+    Set slcCache = ActiveWorkbook.SlicerCaches.Add2(ptTable, "LSP Name", "LSPSlicer")
+    Set slc = slcCache.Slicers.Add(wsDashVis, , "LSP Name", "LSP Name Filter", Top:=230, Left:=sLeft, Width:=220, Height:=180)
+    slc.NumberOfColumns = 2 ' Double wide for LSP names
+    ConnectSlicerToAllPivots slcCache, wsPivots, wsDashText
+    
+    ' 4. DELAY DURATION Slicer (To filter out 'Within TAT')
+    Set slcCache = ActiveWorkbook.SlicerCaches.Add2(ptTable, "Delay Duration", "SevSlicer")
+    Set slc = slcCache.Slicers.Add(wsDashVis, , "Delay Duration", "Filter Severity (Duration)", Top:=420, Left:=sLeft, Width:=220, Height:=180)
+    slc.NumberOfColumns = 2 ' Fits the various delay durations side by side
+    ConnectSlicerToAllPivots slcCache, wsPivots, wsDashText
+    
+    ' Disconnect the % Delayed Chart (PPct) AND Sheet 2 Table (PivotLSPTable) from the Severity Slicer
+    On Error Resume Next
+    slcCache.PivotTables.RemovePivotTable wsPivots.PivotTables("PPct")
+    slcCache.PivotTables.RemovePivotTable wsDashText.PivotTables("PivotLSPTable")
+    On Error GoTo 0
+    
+    ' 5. LTL vs FTL Slicer
+    Set slcCache = ActiveWorkbook.SlicerCaches.Add2(ptTable, "LTL vs FTL", "TypeSlicer")
+    Set slc = slcCache.Slicers.Add(wsDashVis, , "LTL vs FTL", "Filter by LTL/FTL", Top:=610, Left:=sLeft, Width:=220, Height:=65)
+    slc.NumberOfColumns = 2 ' Side by side buttons
+    ConnectSlicerToAllPivots slcCache, wsPivots, wsDashText
+    
+    ' 6. MAPPING STATUS Slicer
+    Set slcCache = ActiveWorkbook.SlicerCaches.Add2(ptTable, "Mapping Status", "MapSlicer")
+    Set slc = slcCache.Slicers.Add(wsDashVis, , "Mapping Status", "Filter by Map Status", Top:=685, Left:=sLeft, Width:=220, Height:=145)
+    slc.NumberOfColumns = 1 ' Left vertical as some statuses can be long strings
+    ConnectSlicerToAllPivots slcCache, wsPivots, wsDashText
+
+    ' Hide Calculation Sheet
+    wsPivots.Visible = xlSheetVeryHidden
+    wsDashVis.Activate
+    ActiveWindow.Zoom = 80
+    
+    Application.ScreenUpdating = True: Application.Calculation = xlCalculationAutomatic: Application.DisplayAlerts = True
+    MsgBox "Dynamic TAT Dashboards successfully generated!" & vbCrLf & vbCrLf & _
+           "Use the Slicers on the right to filter out and drill down into specific data points.", vbInformation, "Process Complete"
+
+End Sub
+
+' ==========================================
+' HELPER FUNCTIONS
+' ==========================================
+Sub ConnectSlicerToAllPivots(slcCache As SlicerCache, wsPivots As Worksheet, wsDashText As Worksheet)
+    Dim pt As PivotTable
+    On Error Resume Next
+    For Each pt In wsPivots.PivotTables
+        slcCache.PivotTables.AddPivotTable pt
+    Next pt
+    For Each pt In wsDashText.PivotTables
+        slcCache.PivotTables.AddPivotTable pt
+    Next pt
+    On Error GoTo 0
+End Sub
+
+Function FindHeader(ws As Worksheet, headerName As String) As Long
+    Dim c As Long
+    For c = 1 To 50
+        If UCase(Trim(ws.Cells(1, c).Value)) = UCase(Trim(headerName)) Then
+            FindHeader = c: Exit Function
+        End If
+    Next c
+    FindHeader = 0
+End Function
+
+Function CleanStr(val As Variant) As String
+    Dim s As String
+    s = Trim(CStr(val))
+    s = Replace(s, Chr(160), ""): s = Replace(s, Chr(10), ""): s = Replace(s, Chr(13), ""): s = Replace(s, " ", "")
+    CleanStr = UCase(s)
+End Function
+
+Function CleanID(val As Variant) As String
+    Dim s As String
+    s = Trim(CStr(val))
+    If IsNumeric(s) Then CleanID = CStr(CDbl(s)) Else CleanID = CleanStr(s)
+End Function
+
+Function ExtractNumeric(ByVal rawVal As Variant) As Variant
+    If IsEmpty(rawVal) Or IsNull(rawVal) Then ExtractNumeric = "": Exit Function
+    If IsNumeric(rawVal) Then ExtractNumeric = CDbl(rawVal): Exit Function
+    Dim strVal As String, i As Integer, c As String, numStr As String, hasDot As Boolean
+    strVal = Trim(CStr(rawVal))
+    For i = 1 To Len(strVal)
+        c = Mid(strVal, i, 1)
+        If c Like "[0-9]" Then
+            numStr = numStr & c
+        ElseIf c = "." And Not hasDot Then
+            numStr = numStr & c: hasDot = True
+        End If
+    Next i
+    If numStr <> "" And numStr <> "." Then ExtractNumeric = CDbl(numStr) Else ExtractNumeric = ""
+End Function
+
+Function ParseSafeDate(ByVal val As Variant) As Date
+    If IsEmpty(val) Or val = "" Then ParseSafeDate = 0: Exit Function
+    If VarType(val) = vbDate Or VarType(val) = vbDouble Then ParseSafeDate = Int(CDbl(val)): Exit Function
+    Dim sVal As String, dPart As String, strArr() As String, parts() As String
+    sVal = Replace(Trim(CStr(val)), Chr(160), " "): strArr = Split(sVal, " "): dPart = strArr(0)
+    parts = Split(dPart, "/")
+    If UBound(parts) = 0 Then parts = Split(dPart, "-")
+    If UBound(parts) = 2 Then
+        If IsNumeric(parts(0)) And IsNumeric(parts(1)) And IsNumeric(parts(2)) Then
+            Dim p0 As Integer, p1 As Integer, p2 As Integer
+            p0 = CInt(parts(0)): p1 = CInt(parts(1)): p2 = CInt(parts(2))
+            If p2 < 100 Then p2 = p2 + 2000
+            If p0 > 12 And p1 <= 12 Then ParseSafeDate = DateSerial(p2, p1, p0): Exit Function
+            If p1 > 12 And p0 <= 12 Then ParseSafeDate = DateSerial(p2, p0, p1): Exit Function
+        End If
+    End If
+    On Error Resume Next
+    ParseSafeDate = Int(CDbl(CDate(dPart)))
+    If Err.Number <> 0 Then ParseSafeDate = Int(CDbl(CDate(val)))
+    On Error GoTo 0
+End Function
+
+' ==========================================
+' ROBUST TOGGLE LOGIC FOR CHART 5
+' ==========================================
+Sub ToggleLTLFTLData()
+    Dim wsDash As Worksheet, wsPivots As Worksheet
+    Dim pt As PivotTable, df As PivotField
+    Dim chtObj As ChartObject
+    
+    On Error Resume Next
+    Set wsDash = ActiveSheet
+    Set wsPivots = wsDash.Parent.Sheets("PivotData")
+    Set pt = wsPivots.PivotTables("PType")
+    Set chtObj = wsDash.ChartObjects("chtLTLFTL")
+    On Error GoTo 0
+    
+    If pt Is Nothing Or chtObj Is Nothing Then Exit Sub
+    
+    Application.ScreenUpdating = False
+    
+    ' Safely swap data fields by checking the explicit Chart Title
+    If InStr(1, chtObj.Chart.ChartTitle.Text, "Volume", vbTextCompare) > 0 Then
+        ' Switch to COST BREAKDOWN
+        ' Loop ensures NO phantom fields are left behind
+        For Each df In pt.DataFields
+            df.Orientation = xlHidden
+        Next df
+        pt.AddDataField pt.PivotFields("Penalty Amount"), "Sum of Penalty", xlSum
+        chtObj.Chart.ChartTitle.Text = "Cost Breakdown: LTL vs FTL"
+    Else
+        ' Switch to VOLUME BREAKDOWN
+        For Each df In pt.DataFields
+            df.Orientation = xlHidden
+        Next df
+        pt.AddDataField pt.PivotFields("LR Count"), "Count of LRs", xlSum
+        chtObj.Chart.ChartTitle.Text = "Volume Breakdown: LTL vs FTL"
+    End If
+    
+    pt.Update
+    DoEvents
+    
+    ' Reapply strict chart formatting to prevent Excel from resetting it during swap
+    chtObj.Chart.HasLegend = True
+    If chtObj.Chart.SeriesCollection.Count > 0 Then
+        chtObj.Chart.ApplyDataLabels Type:=xlDataLabelsShowPercent
+        With chtObj.Chart.SeriesCollection(1).DataLabels
+            .ShowPercentage = True
+            .ShowValue = False
+            .ShowCategoryName = False
+            .Position = xlLabelPositionCenter
+        End With
+    End If
+    
+    Application.ScreenUpdating = True
+End Sub
